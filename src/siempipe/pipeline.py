@@ -6,13 +6,19 @@ Contract
     Empty model.
 
 ``Pipeline.ingest(rows) -> {"accepted": int, "rejected": int}``
-    Normalises a batch and folds the observations into the index.
+    Normalises a batch once and folds only the accepted observations into the
+    index; refused rows never touch the model or its counters.
 
 ``Pipeline.query(rows) -> [hit, ...]``
-    Answers one decision per query row.
+    Answers one decision per accepted query row; malformed queries are skipped
+    and counted under ``queries_rejected`` without changing the other results.
 
 ``Pipeline.snapshot() -> bytes``
-    One byte string for the whole model state.
+    One compact byte string for the whole model state, independent of the order
+    the rows arrived in.
+
+``Pipeline.load(data) -> Pipeline``
+    Rebuilds a model from a previous snapshot.
 
 ``Pipeline.metrics() -> dict``
     Counter mapping.
@@ -24,23 +30,23 @@ Contract
 "bytes"}``
     One-shot helper used by the checks and by ``tools/bench.py``.
 
-Intake is validated once up front so a bad batch is visible before anything is
-stored, and then folded row by row.  The snapshot carries the rows next to the
-cache listing so a reader can rebuild the whole model without asking the index
-for a second copy.
+The snapshot stores the counter cells and the cache residents only -- the raw
+rows are never duplicated -- and every listing is sorted before encoding, so
+replaying the same batch in a different order yields the identical bytes.
 """
 
 from __future__ import annotations
 
-import json
-
 from . import cache as cache_module
+from . import codec
 from . import index as index_module
 from . import ingest
 from . import query as query_module
 from . import report as report_module
 
 HEADER = b"SMP1"
+_SECTION_CELLS = 0
+_SECTION_CACHE = 1
 
 
 class Pipeline:
@@ -61,37 +67,59 @@ class Pipeline:
         return self._cache
 
     def ingest(self, rows):
+        """Validate the batch once and fold only accepted rows."""
         rows = list(rows)
-        for raw in rows:
-            try:
-                ingest.normalize_record(raw, self._meter)
-            except ingest.Rejected:
-                pass
         batch = ingest.ingest_batch(rows, self._meter)
-        for raw in rows:
-            self._index.add(raw, self._meter)
+        for record in batch["accepted"]:
+            self._index.add(record, self._meter)
         ingest.bump(self._meter, "rows_seen", len(rows))
         ingest.bump(self._meter, "accepted", len(batch["accepted"]))
-        return {"accepted": len(batch["accepted"]), "rejected": len(batch["rejected"])}
+        ingest.bump(self._meter, "rejected", len(batch["rejected"]))
+        return {"accepted": len(batch["accepted"]),
+                "rejected": len(batch["rejected"])}
 
     def query(self, rows):
+        """Answer one decision per accepted query row."""
         rows = list(rows)
-        self._hits = query_module.decide(self._index, self._cache, rows, self._meter)
+        self._hits = query_module.decide(
+            self._index, self._cache, rows, self._meter)
         ingest.bump(self._meter, "queries_seen", len(rows))
-        ingest.bump(self._meter, "queries_answered", len(rows))
+        ingest.bump(self._meter, "queries_answered", len(self._hits))
         return self._hits
 
     def metrics(self):
-        return dict(self._meter)
+        counters = dict(self._meter)
+        counters["entries"] = self._index.entries()
+        return counters
 
     def snapshot(self):
-        payload = {"records": self._index.records,
-                   "cache": self._cache.entries()}
-        return HEADER + json.dumps(payload, ensure_ascii=False,
-                                   separators=(",", ":")).encode("utf-8")
+        """Encode counters and cache residents as one order-independent blob."""
+        body = codec.encode_sections((
+            (_SECTION_CELLS, self._index.rows()),
+            (_SECTION_CACHE, self._cache.entries()),
+        ))
+        return HEADER + body
+
+    @classmethod
+    def load(cls, data):
+        """Rebuild a pipeline (index + cache) from a snapshot."""
+        if not data.startswith(HEADER):
+            raise ValueError("bad snapshot header")
+        sections, _position = codec.decode_sections(data, len(HEADER))
+        pipe = cls()
+        for family, value, n, f in sections.get(_SECTION_CELLS, ()):
+            pipe._index._stats[(family, value)] = [int(n), int(f)]
+            if family == "entity":
+                pipe._index._total += int(n)
+                pipe._index._positives += int(f)
+        revision = pipe._index.revision
+        for family, value, n, f in sections.get(_SECTION_CACHE, ()):
+            pipe._cache._items[(family, value)] = {
+                "stat": {"n": int(n), "f": int(f)}, "revision": revision}
+        return pipe
 
     def report(self, truth=None):
-        return report_module.build(self._hits, truth, self._meter)
+        return report_module.build(self._hits, truth, self.metrics())
 
 
 def run(rows, queries, truth=None):
@@ -100,5 +128,8 @@ def run(rows, queries, truth=None):
     pipe.ingest(rows)
     hits = pipe.query(queries)
     snapshot = pipe.snapshot()
-    summary = report_module.build(hits, truth, pipe.metrics())
-    return {"decisions": hits, "report": summary, "snapshot": snapshot, "bytes": len(snapshot)}
+    metrics = pipe.metrics()
+    metrics["bytes"] = len(snapshot)
+    summary = report_module.build(hits, truth, metrics)
+    return {"decisions": hits, "report": summary, "snapshot": snapshot,
+            "bytes": len(snapshot)}

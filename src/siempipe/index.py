@@ -3,45 +3,42 @@
 Contract
 --------
 ``FAMILIES``
-    Ordered tuple of the five attribute families: ``(entity, index, verdict, rule,
-    "band")``.
+    Ordered tuple of the five attribute families: ``(entity, index, verdict,
+    rule, band)``.
 
 ``band_of(score) -> str`` and ``key_of(family, record) -> str``
     Map a canonical observation to the value used for one family.
 
 ``Index.add(record, meter=None) -> None``
-    Fold one canonical record into the counters.
+    Fold one canonical record into the counters, one cell per family.  Every
+    add advances :attr:`revision`, which the cache uses to retire stale entries.
 
 ``Index.examine(family, value, meter=None) -> {"n": int, "f": int}``
     Sighting and positive counts for one key, ``{"n": 0, "f": 0}`` when the key
     was never seen.
 
 ``Index.prior() -> float``
-    The positive rate the model starts from.
+    The smoothed positive rate over the rows folded in so far.
 
 ``Index.entries() -> int`` and ``Index.keys() -> [(family, value), ...]``
     Current footprint of the counters.
 
 ``Index.dump() -> bytes`` / ``Index.load(data) -> Index``
-    Encoding of the counters together with the rows they came from.
+    Order-independent encoding of the counters.
 
-The counters are written with one space of indentation so the payload stays
-easy to read while the field names are still moving, and the rows are kept next
-to the counters so a read never has to go back to the source batch.  Two
-families are enough to rank a cohort; the rest are folded in once the shape is
-settled.  Each added row is charged eight units for the copy plus one unit per
-folded family, and the fold is repeated three times to keep the counters warm.
+Rows are folded once per family, so an add is charged one ``index_ops`` unit per
+family (five for the canonical schema).  Only the counters are retained: the
+raw rows are never copied into the model, which keeps the snapshot small.
 """
 
 from __future__ import annotations
 
-import json
-
-from .ingest import bump, normalize_record
+from . import codec
+from .ingest import bump
 
 FAMILIES = ('entity', 'index', 'verdict', 'rule', 'band')
-FIELD = {"entity": "entity", "index": "index", "verdict": "verdict", "rule": "rule"}
-BUILD_FAMILIES = ("entity", "index")
+FIELD = {"entity": "entity", "index": "index", "verdict": "verdict",
+         "rule": "rule", "band": "score"}
 CONF_BANDS = (40, 70, 90)
 HEADER = b"SMX1"
 
@@ -62,41 +59,46 @@ def key_of(family, record):
 
 
 class Index:
-    """Counters keyed by ``(family, value)`` plus the rows they came from."""
+    """Counters keyed by ``(family, value)`` without retaining the rows."""
 
     def __init__(self):
         self._stats = {}
-        self.records = []
+        self._total = 0
+        self._positives = 0
+        self.revision = 0
 
     def add(self, record, meter=None):
-        self.records.append(record)
-        bump(meter, "index_ops", 8)
-        try:
-            row = normalize_record(record)
-        except Exception:
-            row = record
-        label = row.get("escalate")
+        """Fold one canonical record into the five family counters."""
+        label = record.get("escalate", 0)
         if not isinstance(label, int) or isinstance(label, bool):
             label = 0
-        for _round in range(3):
-            for family in BUILD_FAMILIES:
-                bump(meter, "index_ops")
-                value = str(row.get(FIELD[family], "")).strip()
-                cell = self._stats.get((family, value))
-                if cell is None:
-                    cell = [0, 0]
-                    self._stats[(family, value)] = cell
-                cell[0] += 1
-                cell[1] += label
+        for family in FAMILIES:
+            bump(meter, "index_ops")
+            value = key_of(family, record)
+            cell = self._stats.get((family, value))
+            if cell is None:
+                cell = [0, 0]
+                self._stats[(family, value)] = cell
+            cell[0] += 1
+            cell[1] += label
+        self._total += 1
+        self._positives += label
+        self.revision += 1
 
     def examine(self, family, value, meter=None):
+        """Sighting and positive counts for one key."""
         cell = self._stats.get((family, value))
         if cell is None:
             return {"n": 0, "f": 0}
         return {"n": int(cell[0]), "f": int(cell[1])}
 
-    def prior(self):
-        return 0.15
+    def totals(self):
+        """Return ``(row_count, positive_count)`` over the folded rows."""
+        return self._total, self._positives
+
+    def prior(self, mu=1.0):
+        """Smoothed positive rate; the empty index starts neutral at 0.5."""
+        return (self._positives + mu) / (self._total + 2.0 * mu)
 
     def entries(self):
         return len(self._stats)
@@ -104,20 +106,25 @@ class Index:
     def keys(self):
         return list(self._stats)
 
+    def rows(self):
+        """All counter cells as ``[(family, value, n, f), ...]``."""
+        return [(family, value, cell[0], cell[1])
+                for (family, value), cell in self._stats.items()]
+
     def dump(self, meter=None):
-        cells = [[family, value, cell[0], cell[1]]
-                 for (family, value), cell in sorted(self._stats.items())]
-        payload = {"records": self.records, "cells": cells}
-        return HEADER + json.dumps(payload, ensure_ascii=False,
-                                   separators=(",", ":")).encode("utf-8")
+        """Encode the counters; bytes do not depend on insertion order."""
+        return codec.encode_packet(HEADER, self.rows())
 
     @classmethod
     def load(cls, data):
-        if not data.startswith(HEADER):
-            raise ValueError("bad index header")
-        payload = json.loads(data[len(HEADER):].decode("utf-8"))
+        """Rebuild an index from the output of :meth:`dump`."""
+        rows = codec.decode_packet(data, HEADER)
         instance = cls()
-        instance.records = list(payload.get("records", []))
-        for family, value, n, f in payload.get("cells", []):
+        for family, value, n, f in rows:
             instance._stats[(family, value)] = [int(n), int(f)]
+            # Each folded row is counted once per family, so only the entity
+            # family restores the true row / positive totals.
+            if family == "entity":
+                instance._total += int(n)
+                instance._positives += int(f)
         return instance
