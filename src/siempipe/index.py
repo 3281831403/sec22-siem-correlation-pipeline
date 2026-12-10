@@ -10,7 +10,8 @@ Contract
     Map a canonical observation to the value used for one family.
 
 ``Index.add(record, meter=None) -> None``
-    Fold one canonical record into the counters.
+    Fold one canonical record into the counters, one ``index_ops`` unit per
+    family (five per row), in a single pass.
 
 ``Index.examine(family, value, meter=None) -> {"n": int, "f": int}``
     Sighting and positive counts for one key, ``{"n": 0, "f": 0}`` when the key
@@ -20,28 +21,23 @@ Contract
     The positive rate the model starts from.
 
 ``Index.entries() -> int`` and ``Index.keys() -> [(family, value), ...]``
-    Current footprint of the counters.
+    Current footprint of the counters, sorted so the listing never depends on
+    arrival order.
 
 ``Index.dump() -> bytes`` / ``Index.load(data) -> Index``
-    Encoding of the counters together with the rows they came from.
-
-The counters are written with one space of indentation so the payload stays
-easy to read while the field names are still moving, and the rows are kept next
-to the counters so a read never has to go back to the source batch.  Two
-families are enough to rank a cohort; the rest are folded in once the shape is
-settled.  Each added row is charged eight units for the copy plus one unit per
-folded family, and the fold is repeated three times to keep the counters warm.
+    Order-independent encoding of the counters.  The raw rows stay out of the
+    encoding: the cells alone are enough to rebuild every counter, which keeps
+    the model snapshot small and stable.
 """
 
 from __future__ import annotations
 
 import json
 
-from .ingest import bump, normalize_record
+from .ingest import bump
 
 FAMILIES = ('entity', 'index', 'verdict', 'rule', 'band')
 FIELD = {"entity": "entity", "index": "index", "verdict": "verdict", "rule": "rule"}
-BUILD_FAMILIES = ("entity", "index")
 CONF_BANDS = (40, 70, 90)
 HEADER = b"SMX1"
 
@@ -67,27 +63,24 @@ class Index:
     def __init__(self):
         self._stats = {}
         self.records = []
+        self.version = 0
 
     def add(self, record, meter=None):
+        """Fold one canonical record, charging one unit per family."""
         self.records.append(record)
-        bump(meter, "index_ops", 8)
-        try:
-            row = normalize_record(record)
-        except Exception:
-            row = record
-        label = row.get("escalate")
+        label = record.get("escalate")
         if not isinstance(label, int) or isinstance(label, bool):
             label = 0
-        for _round in range(3):
-            for family in BUILD_FAMILIES:
-                bump(meter, "index_ops")
-                value = str(row.get(FIELD[family], "")).strip()
-                cell = self._stats.get((family, value))
-                if cell is None:
-                    cell = [0, 0]
-                    self._stats[(family, value)] = cell
-                cell[0] += 1
-                cell[1] += label
+        for family in FAMILIES:
+            bump(meter, "index_ops")
+            value = key_of(family, record)
+            cell = self._stats.get((family, value))
+            if cell is None:
+                cell = [0, 0]
+                self._stats[(family, value)] = cell
+            cell[0] += 1
+            cell[1] += label
+        self.version += 1
 
     def examine(self, family, value, meter=None):
         cell = self._stats.get((family, value))
@@ -102,12 +95,16 @@ class Index:
         return len(self._stats)
 
     def keys(self):
-        return list(self._stats)
+        return sorted(self._stats)
+
+    def cells(self):
+        """Counter rows in a stable, order-independent listing."""
+        return [[family, value, cell[0], cell[1]]
+                for (family, value), cell in sorted(self._stats.items())]
 
     def dump(self, meter=None):
-        cells = [[family, value, cell[0], cell[1]]
-                 for (family, value), cell in sorted(self._stats.items())]
-        payload = {"records": self.records, "cells": cells}
+        """Encode the counters without the raw rows."""
+        payload = {"cells": self.cells()}
         return HEADER + json.dumps(payload, ensure_ascii=False,
                                    separators=(",", ":")).encode("utf-8")
 
@@ -117,7 +114,6 @@ class Index:
             raise ValueError("bad index header")
         payload = json.loads(data[len(HEADER):].decode("utf-8"))
         instance = cls()
-        instance.records = list(payload.get("records", []))
         for family, value, n, f in payload.get("cells", []):
             instance._stats[(family, value)] = [int(n), int(f)]
         return instance
